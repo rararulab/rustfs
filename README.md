@@ -3,7 +3,7 @@
 [rustfs/rustfs](https://github.com/rustfs/rustfs) 的自维护版本：**上游正式版 + `patches/` 里的补丁**，只构建 linux/arm64。
 这个分支（`rara`）不放上游源码，构建时现取，所以没有合并冲突要处理。
 
-镜像：`ghcr.io/rararulab/rustfs:<上游版本>-rara.<补丁指纹>`
+镜像：`ghcr.io/rararulab/rustfs:<上游版本>-rara.<补丁和构建配置的指纹>`
 
 ## 现有补丁
 

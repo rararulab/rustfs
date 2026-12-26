@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 发布前的冒烟测试。用法：smoke.sh <镜像>
+# 发布前的冒烟测试。用法：smoke.sh <镜像> [应有的版本号]
 # 用空数据启动一个临时容器，检查：能启动、控制台能打开、S3 读写一致、GitHub/OIDC 登录会带上 state cookie。
 set -euo pipefail
 image=$1
@@ -25,7 +25,9 @@ console=http://$(docker port "$name" 9001/tcp | head -1)
 
 for _ in $(seq 60); do curl -fs -m 3 "$api/health/ready" >/dev/null 2>&1 && break; sleep 1; done
 curl -fs -m 3 "$api/health/ready" >/dev/null || fail "60 秒内没有就绪"
-echo "✓ 启动：$(docker exec "$name" rustfs --version | head -1)"
+version=$(docker exec "$name" rustfs --version | sed -n 1p)
+[ -z "${2:-}" ] || [ "$version" = "rustfs $2" ] || fail "版本号应该是 $2，实际是 $version"
+echo "✓ 启动：$version"
 
 curl -fsL -m 10 "$console/rustfs/console/" | grep -qi rustfs || fail "控制台打不开"
 echo "✓ 控制台"

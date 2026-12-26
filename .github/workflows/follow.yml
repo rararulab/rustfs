@@ -55,8 +55,8 @@ jobs:
             | {tag: .tag_name} + (.assets[] | select(.name | test("^rustfs-console-.*\\.zip$")) | {name, sha256: (.digest | ltrimstr("sha256:"))})')
           [ -n "$console" ] || { echo "::error::找不到对应的控制台版本"; exit 1; }
 
-          # 标签 = 上游版本 + 补丁内容的指纹，内容不变就不重复构建
-          rev=$(cat patches/*.patch Dockerfile 2>/dev/null | sha256sum | cut -c1-8)
+          # 标签 = 上游版本 + 补丁和构建配置的指纹，内容不变就不重复构建
+          rev=$(cat patches/*.patch Dockerfile .github/workflows/follow.yml 2>/dev/null | sha256sum | cut -c1-8)
           tag="$version-rara.$rev"
           token=$(curl -fsS -u "x:$GH_TOKEN" "https://ghcr.io/token?scope=repository:$GITHUB_REPOSITORY:pull" | jq -r .token || true)
           code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" \
@@ -109,6 +109,8 @@ jobs:
           mkdir -p rustfs/static && unzip -qo console.zip -d rustfs/static && rm console.zip
           test -f rustfs/static/index.html
       - name: Build
+        env:
+          RUSTFS_BUILD_VERSION: ${{ needs.plan.outputs.version }}   # 不传的话版本号会显示成提交号
         run: |
           set -euo pipefail
           sudo fallocate -l 12G /mnt/swap2 && sudo chmod 600 /mnt/swap2 && sudo mkswap /mnt/swap2 >/dev/null && sudo swapon /mnt/swap2 || true
@@ -144,7 +146,7 @@ jobs:
             --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label org.opencontainers.image.version="${{ needs.plan.outputs.tag }}" -t "$IMAGE" .
       - name: Smoke test
-        run: scripts/smoke.sh "$IMAGE"
+        run: scripts/smoke.sh "$IMAGE" "${{ needs.plan.outputs.version }}"
       - name: Push
         id: push
         run: |
