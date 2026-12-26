@@ -1,19 +1,15 @@
 name: follow-upstream
 
-# 每 6 小时看一次上游有没有新的正式版；有就打上我们的补丁、构建、测试、发布镜像。
-# 补丁或构建脚本变了也会重新构建。
+# 每 6 小时看一次上游有没有新的正式版。有就合并进来，编译、测试，把镜像推到 R2，
+# 全部通过后才更新 rara 分支。我们自己改了源码，也走同一条流程。
 
 on:
   schedule:
     - cron: "17 */6 * * *"
   push:
     branches: [rara]
-    paths: [patches/**, scripts/**, Dockerfile, .github/workflows/follow.yml]
+    paths: [vendor/**, scripts/**, Dockerfile, .github/workflows/follow.yml]
   workflow_dispatch:
-    inputs:
-      version:
-        description: 上游版本，留空为最新正式版
-        default: ""
 
 permissions: {}
 
@@ -25,45 +21,54 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     permissions:
-      contents: read
-      packages: read
+      contents: write
       actions: write
     outputs:
+      sha: ${{ steps.plan.outputs.sha }}
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
       console: ${{ steps.plan.outputs.console }}
       build: ${{ steps.plan.outputs.build }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: rara
+          fetch-depth: 0
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          WANT: ${{ inputs.version }}
+          HAS_R2: ${{ secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' && vars.R2_ENDPOINT != '' }}
         run: |
           set -euo pipefail
           # 公开仓库 60 天没有提交，GitHub 会停掉定时任务；每次运行重新启用一次来避免
           gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/follow.yml/enable" || true
 
-          path=releases/latest; [ -z "$WANT" ] || path="releases/tags/$WANT"
-          gh api "repos/rustfs/rustfs/$path" > rel.json
-          version=$(jq -r .tag_name rel.json); at=$(jq -r .published_at rel.json)
-          [[ $version =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::不是正式版：$version"; exit 1; }
+          have=$(cat vendor/VERSION)
+          latest=$(gh api repos/rustfs/rustfs/releases/latest --jq .tag_name)
+          [[ $latest =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::不认识的版本号：$latest"; exit 1; }
+          if [ "$latest" != "$have" ] && [ "$(printf '%s\n' "$have" "$latest" | sort -V | tail -1)" = "$latest" ]; then
+            echo "version=$latest" >> "$GITHUB_OUTPUT"   # 先写上，合并失败时 issue 标题要用
+            scripts/follow.sh "$latest" | tee -a "$GITHUB_STEP_SUMMARY"
+            # 编译前先放到 next，通过后才推进 rara
+            git push --quiet --force origin HEAD:refs/heads/next upstream:refs/heads/upstream
+          fi
+          version=$(cat vendor/VERSION)
+
+          # 标签 = 上游版本 + 源码和构建配置的指纹；发布过的会有同名 git 标签，不重复构建
+          rev=$(git rev-parse HEAD:vendor HEAD:Dockerfile HEAD:scripts HEAD:.github/workflows/follow.yml | sha256sum | cut -c1-8)
+          tag="$version-rara.$rev"
+          build=true
+          if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then build=false; fi
+          if [ "$HAS_R2" != true ]; then build=false; echo "::warning::还没配置 R2 密钥，跳过构建"; fi
 
           # 控制台是单独的仓库，取这个版本发布时最新的那一版，和官方一致
+          at=$(gh api "repos/rustfs/rustfs/releases/tags/$version" --jq .published_at)
           console=$(gh api "repos/rustfs/console/releases?per_page=100" | jq -c --arg at "$at" '
             [.[] | select((.draft or .prerelease | not) and .published_at <= $at)] | max_by(.published_at)
             | {tag: .tag_name} + (.assets[] | select(.name | test("^rustfs-console-.*\\.zip$")) | {name, sha256: (.digest | ltrimstr("sha256:"))})')
           [ -n "$console" ] || { echo "::error::找不到对应的控制台版本"; exit 1; }
 
-          # 标签 = 上游版本 + 补丁和构建配置的指纹，内容不变就不重复构建
-          rev=$(cat patches/*.patch Dockerfile .github/workflows/follow.yml 2>/dev/null | sha256sum | cut -c1-8)
-          tag="$version-rara.$rev"
-          token=$(curl -fsS -u "x:$GH_TOKEN" "https://ghcr.io/token?scope=repository:$GITHUB_REPOSITORY:pull" | jq -r .token || true)
-          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" \
-            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
-            "https://ghcr.io/v2/$GITHUB_REPOSITORY/manifests/$tag")
-          build=true; [ "$code" != 200 ] || build=false
-          { echo "version=$version"; echo "tag=$tag"; echo "console=$console"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+          { echo "sha=$(git rev-parse HEAD)"; echo "version=$version"; echo "tag=$tag"; echo "console=$console"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
           echo "上游 $version，镜像标签 $tag，需要构建：$build" >> "$GITHUB_STEP_SUMMARY"
 
   build:
@@ -72,23 +77,20 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 340
     permissions:
-      contents: read
+      contents: write
+      issues: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      IMAGE: 127.0.0.1:5000/rustfs:${{ needs.plan.outputs.tag }}
     steps:
-      - name: Checkout upstream release
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          repository: rustfs/rustfs
-          ref: refs/tags/${{ needs.plan.outputs.version }}
+          ref: ${{ needs.plan.outputs.sha }}
+          path: .repo
           persist-credentials: false
-      - name: Checkout our patches
-        uses: actions/checkout@v4
-        with:
-          path: .rara
-          persist-credentials: false
-      - name: Apply patches
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: .rara/scripts/apply.sh "$PWD" "${{ needs.plan.outputs.version }}"
+      - name: Put the source at the workspace root, where upstream's build expects it
+        run: cp -a .repo/vendor/rustfs/. .
       - name: Setup Rust (upstream's own action)
         uses: ./.github/actions/setup
         with:
@@ -113,60 +115,48 @@ jobs:
           RUSTFS_BUILD_VERSION: ${{ needs.plan.outputs.version }}   # 不传的话版本号会显示成提交号
         run: |
           set -euo pipefail
-          sudo fallocate -l 12G /mnt/swap2 && sudo chmod 600 /mnt/swap2 && sudo mkswap /mnt/swap2 >/dev/null && sudo swapon /mnt/swap2 || true
-          free -g; df -h .
           touch rustfs/build.rs
           cargo build --release --locked --target aarch64-unknown-linux-musl -p rustfs --bin rustfs
-          ls -l target/aarch64-unknown-linux-musl/release/rustfs
-      - uses: actions/upload-artifact@v4
-        with:
-          name: rustfs-arm64
-          path: target/aarch64-unknown-linux-musl/release/rustfs
-          retention-days: 3
-
-  publish:
-    needs: [plan, build]
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      packages: write
-      issues: write
-    env:
-      IMAGE: ghcr.io/${{ github.repository }}:${{ needs.plan.outputs.tag }}
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: rustfs-arm64
-      - name: Build image
-        run: |
-          docker build --build-arg VERSION="${{ needs.plan.outputs.version }}" \
-            --label org.opencontainers.image.source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label org.opencontainers.image.version="${{ needs.plan.outputs.tag }}" -t "$IMAGE" .
+          mkdir -p .image && cp .repo/Dockerfile target/aarch64-unknown-linux-musl/release/rustfs .image/
+          docker build --build-arg VERSION="$VERSION" --label org.opencontainers.image.version="$TAG" -t "$IMAGE" .image
       - name: Smoke test
-        run: scripts/smoke.sh "$IMAGE" "${{ needs.plan.outputs.version }}"
-      - name: Push
+        run: .repo/scripts/smoke.sh "$IMAGE" "$VERSION"
+      - name: Push to R2
         id: push
-        run: |
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE"
-          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
-          echo "digest=${ref#*@}" >> "$GITHUB_OUTPUT"
-          echo "已发布 \`$IMAGE@${ref#*@}\`" >> "$GITHUB_STEP_SUMMARY"
-      - name: Announce
         env:
-          TAG: ${{ needs.plan.outputs.tag }}
-          VERSION: ${{ needs.plan.outputs.version }}
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          .repo/scripts/registry.sh
+          docker push --quiet "$IMAGE"
+          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE")
+          # 删掉本地的再拉一次，确认 R2 里存的是完整的
+          docker image rm "$IMAGE" "$ref" >/dev/null 2>&1 || true
+          docker pull --quiet "$ref"
+          docker run --rm --entrypoint rustfs "$ref" --version | head -1
+          docker rm -f registry >/dev/null
+          echo "digest=${ref#*@}" >> "$GITHUB_OUTPUT"
+      - name: Advance rara, tag, announce
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ needs.plan.outputs.sha }}
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
-          printf '镜像已构建并通过冒烟测试：\n\n```\n%s@%s\n```\n\n上游更新说明：https://github.com/rustfs/rustfs/releases/tag/%s\n\n部署：在 infra 仓库改 `apps/rustfs/rustfs.yaml` 的镜像，合并后 `just apply rustfs`。部署完关掉这个 issue。\n' \
-            "$IMAGE" "$DIGEST" "$VERSION" > body.md
+          set -euo pipefail
+          # 合并了新版本时推进 rara；期间有人往 rara 推过提交的话不是快进，会失败，下次重来
+          [ "$(gh api "repos/$GH_REPO/git/ref/heads/rara" --jq .object.sha)" = "$SHA" ] ||
+            gh api -X PATCH "repos/$GH_REPO/git/refs/heads/rara" -f sha="$SHA" -F force=false >/dev/null
+          gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$SHA" >/dev/null
+          printf '编译和测试都通过了，镜像在 R2：\n\n```\n127.0.0.1:5050/rustfs:%s@%s\n```\n\n上游更新说明：https://github.com/rustfs/rustfs/releases/tag/%s\n\n部署步骤见 infra 仓库 `apps/rustfs/AGENTS.md`「升级」。部署完关掉这个 issue。\n' \
+            "$TAG" "$DIGEST" "$VERSION" > body.md
           gh issue create --title "可以部署：$TAG" --body-file body.md
 
   alert:
-    needs: [plan, build, publish]
+    needs: [plan, build]
     if: failure()
     runs-on: ubuntu-latest
     permissions:
@@ -178,6 +168,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TITLE: 跟进上游失败：${{ needs.plan.outputs.version || '查询版本' }}
         run: |
-          open=$(gh issue list --state open --json title --jq "[.[] | select(.title == env.TITLE)] | length")
+          open=$(gh issue list --state open --json title --jq '[.[] | select(.title == env.TITLE)] | length')
           [ "$open" != 0 ] || gh issue create --title "$TITLE" \
-            --body "多半是补丁打不上新版本，或冒烟测试没过。日志：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            --body "多半是合并有冲突，或者测试没过。rara 分支和线上版本都没变。日志：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
