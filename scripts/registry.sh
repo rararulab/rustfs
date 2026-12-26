@@ -6,7 +6,7 @@ port=${REGISTRY_PORT:-5000}
 : "${R2_ENDPOINT:?}" "${R2_BUCKET:?}" "${R2_ACCESS_KEY_ID:?}" "${R2_SECRET_ACCESS_KEY:?}"
 export REGISTRY_STORAGE_S3_ACCESSKEY=$R2_ACCESS_KEY_ID REGISTRY_STORAGE_S3_SECRETKEY=$R2_SECRET_ACCESS_KEY
 
-docker rm -f registry >/dev/null 2>&1 || true
+docker rm -fv registry >/dev/null 2>&1 || true
 docker run -d --name registry -p "127.0.0.1:$port:5000" \
   -e REGISTRY_STORAGE=s3 \
   -e REGISTRY_STORAGE_S3_REGIONENDPOINT="$R2_ENDPOINT" \

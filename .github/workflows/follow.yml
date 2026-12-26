@@ -37,7 +37,7 @@ jobs:
       - id: plan
         env:
           GH_TOKEN: ${{ github.token }}
-          HAS_R2: ${{ secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' && vars.R2_ENDPOINT != '' }}
+          HAS_R2: ${{ secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' && secrets.R2_ENDPOINT != '' }}
         run: |
           set -euo pipefail
           # 公开仓库 60 天没有提交，GitHub 会停掉定时任务；每次运行重新启用一次来避免
@@ -124,7 +124,7 @@ jobs:
       - name: Push to R2
         id: push
         env:
-          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_BUCKET: ${{ vars.R2_BUCKET }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}

@@ -48,7 +48,7 @@ git merge upstream                # 解决冲突后提交，再推送 rara 和 u
 R2 只能存文件，所以谁要用谁就在本机跑一个 registry 程序读写它，没有对外的地址。
 云端用 `scripts/registry.sh`，Mac 上是 `infra` 的 `apps/registry/`（只读）。
 
-仓库设置：变量 `R2_ENDPOINT`、`R2_BUCKET`，密钥 `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`（只限这个 bucket，可读写）。
+仓库设置：变量 `R2_BUCKET`，密钥 `R2_ENDPOINT`、`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY`（只限这个 bucket，可读写）。用 `infra` 的 `just registry-keys` 设置。
 没配置密钥时会跳过构建。
 
 RustFS 代码沿用上游的 Apache-2.0 许可，见 `vendor/rustfs/LICENSE`。

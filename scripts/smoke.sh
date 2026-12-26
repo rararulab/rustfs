@@ -6,7 +6,7 @@ image=$1
 name=rustfs-smoke-$$
 user=smoke-access secret=smoke-secret-key
 tmp=$(mktemp -d)
-trap 'docker rm -f "$name" >/dev/null 2>&1; rm -rf "$tmp"' EXIT
+trap 'docker rm -fv "$name" >/dev/null 2>&1; rm -rf "$tmp"' EXIT
 fail() { echo "✗ $*"; docker logs --tail 40 "$name" 2>&1 || true; exit 1; }
 
 # OIDC 用 Google 的公开发现文档，只走到“跳转去登录”这一步，不需要真的账号
